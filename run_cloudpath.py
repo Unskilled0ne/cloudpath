@@ -19,6 +19,7 @@ def main():
     parser.add_argument("--soar", action="store_true", help="Forward critical escalation paths to Aegis-SOAR webhook")
     parser.add_argument("--serve", action="store_true", help="Launch CloudPath API server")
     parser.add_argument("--port", type=int, default=8083, help="Port for API server (default: 8083)")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1; use 0.0.0.0 to expose it)")
     args = parser.parse_args()
 
     if not os.path.exists(args.input):
@@ -59,8 +60,8 @@ def main():
         def get_hygiene():
             return results["hygiene_findings"]
 
-        print(f"[*] Starting CloudPath API on http://0.0.0.0:{args.port}...")
-        uvicorn.run(api_app, host="0.0.0.0", port=args.port, log_level="warning")
+        print(f"[*] Starting CloudPath API on http://{args.host}:{args.port}...")
+        uvicorn.run(api_app, host=args.host, port=args.port, log_level="warning")
 
 if __name__ == "__main__":
     main()
