@@ -1,132 +1,111 @@
-# CloudPath: Graph-Based AWS IAM Attack-Path & Privilege Escalation Auditor 🌐🛡️
+# cloudpath
 
-**Identify privilege escalation chains, multi-hop role-assumption graphs, and identity hygiene flaws in AWS environments.**  
-*Engineered by [Vasilis Tsiamouras](https://www.linkedin.com/in/vasilis-tsiamouras/)*
+Finds privilege-escalation paths in an AWS account's IAM configuration by
+turning users, roles and trust relationships into a graph and searching it for
+routes to administrator. Works offline from an IAM export; it never needs
+credentials for the account it is auditing.
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
-[![NetworkX](https://img.shields.io/badge/Graph-NetworkX%203.0%2B-orange.svg)](https://networkx.org/)
-[![Pydantic v2](https://img.shields.io/badge/Data-Pydantic%20v2-green.svg)](https://pydantic.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
----
+## Latest run
 
-## 📌 Overview
+Against `fixtures/cloudgoat_iam_privesc.json` (5 users, 4 roles, 48 trust and
+permission edges):
 
-AWS Identity and Access Management (IAM) permissions can easily compound into unintended privilege escalation paths. An unprivileged user or role with seemingly benign permissions (`iam:CreateAccessKey`, `iam:PassRole` with `ec2:RunInstances`, or `iam:UpdateAssumeRolePolicy`) can frequently escalate to full Administrator access.
-
-**CloudPath** is an offline, graph-based security analysis tool that maps AWS IAM configurations into directed graphs using **NetworkX**, tracing all deterministic escalation paths and hygiene issues without needing active AWS credentials during evaluation.
-
----
-
-## 🏗️ Architecture
-
-```mermaid
-flowchart LR
-    A[AWS IAM Data<br/>get-account-authorization-details] --> B[IAM Parser & Normalizer]
-    B --> C[(NetworkX Directed Graph<br/>Identities & Trust Edges)]
-    C --> D[Escalation Engine<br/>8 Attack Rules]
-    C --> E[Hygiene Engine<br/>MFA, Keys, Wildcards]
-    D --> F[Rich CLI Tables]
-    D --> G[Markdown Report]
-    D --> H[Aegis-SOAR Webhook Bridge]
-    E --> F
-    E --> G
-```
-
-### Key Capabilities
-1. **Multi-Hop Graph Traversal:** Identifies multi-step `AssumeRole` chains where Identity A assumes Role B, which assumes administrative Role C.
-2. **8 Privilege Escalation Rules:**
-   - `iam:PassRole` combined with `ec2:RunInstances` or `lambda:CreateFunction`
-   - `iam:CreateAccessKey` on target administrative identities
-   - `iam:AttachUserPolicy` / `iam:AttachGroupPolicy`
-   - Multi-hop `sts:AssumeRole` chain traversal
-   - Wildcard principal trust policies (`Principal: *`)
-   - `iam:CreateLoginProfile` / `iam:UpdateLoginProfile`
-   - `iam:UpdateAssumeRolePolicy` trust document tampering
-   - `iam:SetDefaultPolicyVersion` rollbacks
-3. **Identity Hygiene Auditing:**
-   - Console access without Multi-Factor Authentication (MFA)
-   - Stale access keys active for $> 90$ days
-   - Overly permissive wildcard statements (`Action: *`, `Resource: *`)
-   - Unrestricted cross-account trust relationships
-4. **SOAR Integration:** Automatically dispatches alerts for critical escalation paths directly to **Aegis-SOAR**.
-
----
-
-## 📁 Repository Structure
+| | Count |
+|---|---:|
+| Escalation paths to admin | 33 |
+| of which critical (one hop) | 12 |
+| Hygiene findings | 3 |
 
 ```
-cloudpath/
-├── README.md                          # Documentation
-├── requirements.txt                   # Dependencies (networkx, rich, pydantic, requests)
-├── run_cloudpath.py                   # CLI runner and benchmark auditor
-├── cloudpath/
-│   ├── parser.py                      # IAM authorization details parser & normalizer
-│   ├── graph.py                       # NetworkX IAM directed graph model
-│   ├── analyzer.py                    # Attack-path orchestrator
-│   ├── reporter.py                    # Terminal renderer & Markdown export
-│   ├── soar_bridge.py                 # Forwarder to Aegis-SOAR incident response
-│   └── rules/
-│       ├── escalation.py              # Privilege escalation detection rules
-│       └── hygiene.py                 # Security hygiene checks
-├── fixtures/
-│   └── cloudgoat_iam_privesc.json     # CloudGoat IAM privilege escalation benchmark
-├── tests/
-│   └── test_rules.py                  # Unit and integration test suite
-└── reports/                           # Output directory for audit reports
+CP-ESC-03  Direct Policy Self-Attachment    CRITICAL  ci-deployer        -> ci-deployer
+CP-ESC-05  Wildcard Principal Trust Policy  CRITICAL  * (any identity)   -> vendor-data-sync
+CP-ESC-01  PassRole with Compute Execution  CRITICAL  dev-lambda-runner  -> admin-compute-role
+CP-ESC-02  CreateAccessKey on Privileged    CRITICAL  intern-security    -> admin-executive
+CP-ESC-04  Multi-Hop AssumeRole Chain       HIGH      audit-contractor   -> admin-breakglass-role (2 hops)
+...
 ```
 
----
+## What it detects
 
-## 🚀 Quickstart Guide
+Escalation (each mapped to MITRE ATT&CK):
 
-### 1. Installation
+| Rule | Path |
+|---|---|
+| CP-ESC-01 | `iam:PassRole` plus `ec2:RunInstances` or `lambda:CreateFunction` onto an admin role |
+| CP-ESC-02 | `iam:CreateAccessKey` on a more privileged user |
+| CP-ESC-03 | attaching or writing a policy onto yourself (`Attach*Policy`, `Put*Policy`) |
+| CP-ESC-04 | multi-hop `sts:AssumeRole` chains ending at an admin role |
+| CP-ESC-05 | role trust policies with `Principal: *` |
+| CP-ESC-06 | `iam:CreateLoginProfile` / `UpdateLoginProfile` on a privileged user |
+| CP-ESC-07 | `iam:UpdateAssumeRolePolicy`: rewriting who may assume an admin role |
+| CP-ESC-08 | `iam:CreatePolicyVersion` / `SetDefaultPolicyVersion` on a managed policy |
+
+Hygiene:
+
+| Rule | Check | Needs |
+|---|---|---|
+| CP-HYG-01 | privileged user without MFA | credential report |
+| CP-HYG-02 | active access key older than 90 days | credential report |
+| CP-HYG-03 | trust in an account outside your own | export only |
+| CP-HYG-04 | `Action: *` on `Resource: *` | export only |
+
+The bundled fixture exercises rules 01 to 05; 06 to 08 are implemented but have
+no fixture case yet.
+
+## Audit a real account
+
+```bash
+aws iam get-account-authorization-details > account_iam.json
+
+aws iam generate-credential-report
+aws iam get-credential-report --query Content --output text | base64 -d > credential_report.csv
+
+./run_cloudpath.py --input account_iam.json --credential-report credential_report.csv --report
+```
+
+The authorization-details export has policies and trust relationships but no
+MFA devices or access-key dates. Without `--credential-report`, cloudpath
+treats MFA as unknown and skips CP-HYG-01 and CP-HYG-02 instead of guessing.
+With it, MFA status comes from `mfa_active` and key age from
+`access_key_N_last_rotated`.
+
+Only read access is needed: `iam:GetAccountAuthorizationDetails`,
+`iam:GenerateCredentialReport` and `iam:GetCredentialReport`.
+
+## Run it
 
 ```bash
 git clone https://github.com/Unskilled0ne/cloudpath.git
 cd cloudpath
-
-python3 -m venv venv
-source venv/bin/activate
+python3 -m venv venv && . venv/bin/activate
 pip install -r requirements.txt
+
+./run_cloudpath.py                    # the bundled fixture
+./run_cloudpath.py --report           # also write reports/ Markdown
+./run_cloudpath.py --soar             # send critical paths to aegis-soar
+./run_cloudpath.py --serve            # JSON API on 127.0.0.1:8083
+pytest                                # 10 tests
 ```
 
-### 2. Run Audit Against Benchmark Fixture
+`--serve` exposes `/api/analysis`, `/api/paths` and `/api/hygiene`. `--soar`
+posts critical paths to [aegis-soar](https://github.com/Unskilled0ne/aegis-soar).
 
-Run an analysis against the included CloudGoat privilege escalation environment:
+## Layout
 
-```bash
-./run_cloudpath.py --fixture fixtures/cloudgoat_iam_privesc.json
+```
+run_cloudpath.py        CLI
+cloudpath/parser.py     IAM export and credential report parsing
+cloudpath/graph.py      NetworkX graph of identities and trust edges
+cloudpath/analyzer.py   runs the rule engines
+cloudpath/rules/        escalation.py, hygiene.py
+cloudpath/reporter.py   terminal tables and Markdown
+fixtures/               CloudGoat-style vulnerable account
+tests/                  rule tests and real-input-shape tests
 ```
 
-This will:
-1. Parse users, roles, groups, managed policies, and inline statements.
-2. Build the privilege and trust graph.
-3. Detect escalation paths to administrator roles.
-4. Render findings in styled terminal tables and save `reports/attack_paths.md`.
+## Author
 
-### 3. Audit a Live AWS Account
-
-Export account IAM details using the AWS CLI and run CloudPath offline:
-
-```bash
-# 1. Export IAM authorization details
-aws iam get-account-authorization-details > account_iam.json
-
-# 2. Run CloudPath auditor
-./run_cloudpath.py --fixture account_iam.json --report reports/live_audit.md
-```
-
-### 4. Run Unit Tests
-
-```bash
-./venv/bin/python -m unittest discover -s tests
-```
-
----
-
-## 👤 Author
-
-**Vasilis Tsiamouras**  
-- LinkedIn: [linkedin.com/in/vasilis-tsiamouras](https://www.linkedin.com/in/vasilis-tsiamouras/)  
-- Focus: Cloud Security, Offensive Security & Penetration Testing | University of Thessaly
+Vasilis Tsiamouras · [LinkedIn](https://www.linkedin.com/in/vasilis-tsiamouras/)

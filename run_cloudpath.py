@@ -15,6 +15,10 @@ def main():
         default=os.path.join(os.path.dirname(__file__), "fixtures", "cloudgoat_iam_privesc.json"),
         help="Path to aws iam get-account-authorization-details JSON output"
     )
+    parser.add_argument(
+        "--credential-report",
+        help="CSV from aws iam get-credential-report; supplies MFA status and access-key age",
+    )
     parser.add_argument("--report", action="store_true", help="Generate Markdown audit report in reports/ directory")
     parser.add_argument("--soar", action="store_true", help="Forward critical escalation paths to Aegis-SOAR webhook")
     parser.add_argument("--serve", action="store_true", help="Launch CloudPath API server")
@@ -26,7 +30,7 @@ def main():
         print(f"Error: input file {args.input} does not exist.")
         sys.exit(1)
 
-    analyzer = CloudPathAnalyzer.from_file(args.input)
+    analyzer = CloudPathAnalyzer.from_file(args.input, credential_report_path=args.credential_report)
     results = analyzer.analyze()
 
     reporter = CloudPathReporter(results)
