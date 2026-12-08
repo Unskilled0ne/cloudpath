@@ -24,6 +24,7 @@ def main():
     parser.add_argument("--profile", help="AWS profile for --live")
     parser.add_argument("--region", help="Region for --live's Lambda and EC2 inventory")
     parser.add_argument("--save", help="With --live, write the collected data to this JSON file for later runs")
+    parser.add_argument("--json", metavar="PATH", help="Write the full results as JSON (what nist-csf-assessment --evidence reads)")
     parser.add_argument("--report", action="store_true", help="Generate Markdown audit report in reports/ directory")
     parser.add_argument("--soar", action="store_true", help="Forward critical escalation paths to Aegis-SOAR webhook")
     parser.add_argument("--serve", action="store_true", help="Launch CloudPath API server")
@@ -59,6 +60,12 @@ def main():
 
     reporter = CloudPathReporter(results)
     reporter.print_cli_summary()
+
+    if args.json:
+        import json
+        with open(args.json, "w", encoding="utf-8") as f:
+            json.dump(results, f, indent=2, default=str)
+        print(f"[*] Results written to: {args.json}")
 
     if args.report:
         report_path = reporter.generate_markdown_report()

@@ -110,3 +110,15 @@ def test_cli_accepts_a_credential_report(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     assert "CP-HYG-01" in proc.stdout or "MFA" in proc.stdout
+
+
+def test_cli_writes_results_json(tmp_path):
+    out = tmp_path / "cloudpath.json"
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "run_cloudpath.py"), "--json", str(out)],
+        capture_output=True, text=True, cwd=ROOT,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(out.read_text())
+    assert data["summary"]["total_escalation_paths"] == len(data["escalation_paths"]) > 0
+    assert {"rule_id", "severity", "source_identity"} <= set(data["escalation_paths"][0])
