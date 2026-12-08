@@ -15,6 +15,15 @@ def main():
         default=os.path.join(os.path.dirname(__file__), "fixtures", "cloudgoat_iam_privesc.json"),
         help="Path to aws iam get-account-authorization-details JSON output"
     )
+    parser.add_argument(
+        "--credential-report",
+        help="CSV from aws iam get-credential-report; supplies MFA status and access-key age",
+    )
+    parser.add_argument("--live", action="store_true",
+                        help="Collect from AWS with the current credentials (read-only; SecurityAudit is enough)")
+    parser.add_argument("--profile", help="AWS profile for --live")
+    parser.add_argument("--region", help="Region for --live's Lambda and EC2 inventory")
+    parser.add_argument("--save", help="With --live, write the collected data to this JSON file for later runs")
     parser.add_argument("--report", action="store_true", help="Generate Markdown audit report in reports/ directory")
     parser.add_argument("--soar", action="store_true", help="Forward critical escalation paths to Aegis-SOAR webhook")
     parser.add_argument("--serve", action="store_true", help="Launch CloudPath API server")
@@ -22,11 +31,30 @@ def main():
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1; use 0.0.0.0 to expose it)")
     args = parser.parse_args()
 
-    if not os.path.exists(args.input):
-        print(f"Error: input file {args.input} does not exist.")
-        sys.exit(1)
-
-    analyzer = CloudPathAnalyzer.from_file(args.input)
+    if args.live:
+        try:
+            from cloudpath.live import collect
+            data, report, notes = collect(profile=args.profile, region=args.region)
+        except ImportError:
+            sys.exit("--live needs boto3: pip install boto3")
+        except Exception as e:  # botocore raises many types; none should print a traceback with request details
+            sys.exit(f"Error: could not read IAM from AWS: {type(e).__name__}: {e}")
+        for note in notes:
+            print(f"[!] {note}")
+        if args.save:
+            import json
+            with open(args.save, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, default=str)
+            if report:
+                with open(os.path.splitext(args.save)[0] + "-credential-report.csv", "w", encoding="utf-8") as f:
+                    f.write(report)
+            print(f"[*] Collected data saved to {args.save}")
+        analyzer = CloudPathAnalyzer(data, credential_report=report)
+    else:
+        if not os.path.exists(args.input):
+            print(f"Error: input file {args.input} does not exist.")
+            sys.exit(1)
+        analyzer = CloudPathAnalyzer.from_file(args.input, credential_report_path=args.credential_report)
     results = analyzer.analyze()
 
     reporter = CloudPathReporter(results)
