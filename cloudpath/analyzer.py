@@ -1,23 +1,29 @@
 import json
-from typing import Dict, Any, List
+from typing import Any, Dict, List, Optional
 from cloudpath.parser import IAMAuthorizationDetails
 from cloudpath.graph import IAMAttackGraph
 from cloudpath.rules.escalation import EscalationRuleEngine, EscalationFinding
 from cloudpath.rules.hygiene import HygieneRuleEngine, HygieneFinding
 
 class CloudPathAnalyzer:
-    def __init__(self, raw_iam_data: Dict[str, Any]):
+    def __init__(self, raw_iam_data: Dict[str, Any], credential_report: Optional[str] = None, now=None):
         self.raw_data = raw_iam_data
-        self.auth = IAMAuthorizationDetails(self.raw_data)
+        self.auth = IAMAuthorizationDetails(self.raw_data, now=now)
+        if credential_report is not None:
+            self.auth.apply_credential_report(credential_report)
         self.attack_graph = IAMAttackGraph(self.auth)
         self.escalation_engine = EscalationRuleEngine(self.auth, self.attack_graph)
         self.hygiene_engine = HygieneRuleEngine(self.auth)
 
     @classmethod
-    def from_file(cls, filepath: str) -> "CloudPathAnalyzer":
+    def from_file(cls, filepath: str, credential_report_path: Optional[str] = None, now=None) -> "CloudPathAnalyzer":
         with open(filepath, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return cls(data)
+        report = None
+        if credential_report_path:
+            with open(credential_report_path, "r", encoding="utf-8") as f:
+                report = f.read()
+        return cls(data, credential_report=report, now=now)
 
     def analyze(self) -> Dict[str, Any]:
         escalation_paths = self.escalation_engine.evaluate_all()

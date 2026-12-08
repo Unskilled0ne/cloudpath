@@ -1,7 +1,54 @@
-from typing import List, Dict, Any, Set, Literal
+from typing import List, Literal
+
 from pydantic import BaseModel
-from cloudpath.parser import IAMAuthorizationDetails, match_permission
-from cloudpath.graph import IAMAttackGraph
+
+from cloudpath.graph import ADMIN, IAMAttackGraph, short
+from cloudpath.parser import IAMAuthorizationDetails
+
+# rule id -> (name, MITRE ATT&CK, remediation)
+RULES = {
+    "CP-ESC-01": ("PassRole to a new Lambda function", "T1548 / T1078.004",
+                  "Scope iam:PassRole to the specific non-admin roles each team deploys with, or add an iam:PassedToService condition."),
+    "CP-ESC-02": ("CreateAccessKey for another user", "T1098.001",
+                  "Restrict iam:CreateAccessKey to the caller's own user: Resource arn:aws:iam::*:user/${aws:username}."),
+    "CP-ESC-03": ("Attach or put a policy on itself", "T1098.003",
+                  "Remove iam:AttachUserPolicy / iam:PutUserPolicy, or set a permissions boundary that excludes IAM writes."),
+    "CP-ESC-04": ("AssumeRole into an admin role", "T1078.004",
+                  "Narrow the admin role's trust policy and the sts:AssumeRole grants that reach it."),
+    "CP-ESC-05": ("Wildcard principal in a trust policy", "T1199",
+                  "Name explicit account IDs or role ARNs in the trust policy, with an sts:ExternalId condition for third parties."),
+    "CP-ESC-06": ("Set another user's console password", "T1098",
+                  "Restrict iam:CreateLoginProfile / iam:UpdateLoginProfile to the caller's own user."),
+    "CP-ESC-07": ("Rewrite an admin role's trust policy", "T1098",
+                  "Reserve iam:UpdateAssumeRolePolicy for IAM administrators."),
+    "CP-ESC-08": ("Create or restore a policy version", "T1098.003",
+                  "Remove iam:CreatePolicyVersion / iam:SetDefaultPolicyVersion on policies that apply to the caller, and delete old admin versions."),
+    "CP-ESC-09": ("PassRole to a new EC2 instance", "T1548 / T1078.004",
+                  "Scope iam:PassRole and ec2:RunInstances; do not give admin roles an instance profile."),
+    "CP-ESC-10": ("PassRole to an ECS task", "T1548 / T1078.004",
+                  "Scope iam:PassRole and ecs:RunTask to the task roles each service needs."),
+    "CP-ESC-11": ("PassRole to a Glue job or dev endpoint", "T1548 / T1078.004",
+                  "Scope iam:PassRole to Glue's own service role; restrict glue:CreateDevEndpoint and glue:CreateJob."),
+    "CP-ESC-12": ("PassRole to a CloudFormation stack", "T1548 / T1078.004",
+                  "Scope iam:PassRole for CloudFormation to a deployment role without IAM write access."),
+    "CP-ESC-13": ("PassRole to a Data Pipeline", "T1548 / T1078.004",
+                  "Scope iam:PassRole for Data Pipeline; the service is closed to new customers, so remove access."),
+    "CP-ESC-14": ("PassRole to SageMaker", "T1548 / T1078.004",
+                  "Scope iam:PassRole for SageMaker to execution roles without admin rights."),
+    "CP-ESC-15": ("PassRole to a CodeBuild project", "T1548 / T1078.004",
+                  "Scope iam:PassRole and codebuild:CreateProject to the build roles each pipeline needs."),
+    "CP-ESC-16": ("Add itself to an admin group", "T1098",
+                  "Reserve iam:AddUserToGroup for IAM administrators, or scope it to non-admin groups."),
+    "CP-ESC-17": ("Attach or put a policy on its own group", "T1098.003",
+                  "Remove iam:AttachGroupPolicy / iam:PutGroupPolicy on groups the caller belongs to."),
+    "CP-ESC-18": ("Attach or put a policy on a role it controls", "T1098.003",
+                  "Remove iam:AttachRolePolicy / iam:PutRolePolicy on the caller's own role and on roles it can assume."),
+    "CP-ESC-19": ("Replace an admin Lambda function's code", "T1525",
+                  "Scope lambda:UpdateFunctionCode to functions whose execution roles are not privileged."),
+    "CP-ESC-20": ("Run commands on an instance with an admin profile", "T1651",
+                  "Scope ssm:SendCommand / ssm:StartSession by instance tag, and keep admin roles off instance profiles."),
+}
+
 
 class EscalationFinding(BaseModel):
     rule_id: str
@@ -14,6 +61,8 @@ class EscalationFinding(BaseModel):
     hop_count: int
     attack_chain: List[str]
     remediation: str
+    conditional: bool = False
+
 
 class EscalationRuleEngine:
     def __init__(self, auth: IAMAuthorizationDetails, attack_graph: IAMAttackGraph):
@@ -21,209 +70,62 @@ class EscalationRuleEngine:
         self.attack_graph = attack_graph
 
     def evaluate_all(self) -> List[EscalationFinding]:
+        findings = self.detect_graph_paths() + self.detect_wildcard_trust()
+        return sorted(findings, key=lambda f: (0 if f.severity == "CRITICAL" else 1, f.hop_count, f.rule_id, f.source_identity))
+
+    def detect_graph_paths(self) -> List[EscalationFinding]:
         findings = []
-        findings.extend(self.detect_passrole_compute())
-        findings.extend(self.detect_create_access_key())
-        findings.extend(self.detect_attach_policy_privesc())
-        findings.extend(self.detect_assumerole_chains())
-        findings.extend(self.detect_wildcard_trust())
-        findings.extend(self.detect_login_profile_hijack())
-        findings.extend(self.detect_update_trust_policy())
-        findings.extend(self.detect_policy_version_privesc())
-        return sorted(findings, key=lambda f: (0 if f.severity == "CRITICAL" else 1, f.hop_count))
-
-    def detect_passrole_compute(self) -> List[EscalationFinding]:
-        findings = []
-        compute_actions = [
-            "lambda:createfunction", "ec2:runinstances", "ecs:runtask",
-            "glue:createjob", "codebuild:startbuild"
-        ]
-
-        for u_arn, u in self.auth.users.items():
-            if u.admin_privileges:
-                continue
-            has_pass = match_permission(u.permissions, "iam:PassRole")
-            has_compute = any(match_permission(u.permissions, a) for a in compute_actions)
-
-            if has_pass and has_compute:
-                for r_arn, r in self.auth.roles.items():
-                    if r.admin_privileges:
-                        findings.append(EscalationFinding(
-                            rule_id="CP-ESC-01",
-                            name="PassRole with Compute Execution",
-                            severity="CRITICAL",
-                            source_identity=u_arn,
-                            target_identity=r_arn,
-                            mitre_attack_id="T1548 / T1078.004",
-                            description=f"Identity {u.name} can pass high-privilege role {r.name} to compute services to execute code with admin permissions.",
-                            hop_count=1,
-                            attack_chain=[f"{u.name} [iam:PassRole + Compute] -> {r.name}"],
-                            remediation="Scope iam:PassRole Resource to least-privilege non-administrative roles."
-                        ))
-        return findings
-
-    def detect_create_access_key(self) -> List[EscalationFinding]:
-        findings = []
-        for u_arn, u in self.auth.users.items():
-            if u.admin_privileges:
-                continue
-            if match_permission(u.permissions, "iam:CreateAccessKey"):
-                for target_arn, target_u in self.auth.users.items():
-                    if u_arn != target_arn and target_u.admin_privileges:
-                        findings.append(EscalationFinding(
-                            rule_id="CP-ESC-02",
-                            name="CreateAccessKey on Privileged User",
-                            severity="CRITICAL",
-                            source_identity=u_arn,
-                            target_identity=target_arn,
-                            mitre_attack_id="T1098",
-                            description=f"Identity {u.name} has permission to generate active API access keys for administrative user {target_u.name}.",
-                            hop_count=1,
-                            attack_chain=[f"{u.name} [iam:CreateAccessKey] -> {target_u.name}"],
-                            remediation="Revoke iam:CreateAccessKey or restrict Resource to own ARN (${aws:username})."
-                        ))
-        return findings
-
-    def detect_attach_policy_privesc(self) -> List[EscalationFinding]:
-        findings = []
-        grant_actions = ["iam:attachuserpolicy", "iam:attachrolepolicy", "iam:putuserpolicy", "iam:putrolepolicy"]
-
-        for u_arn, u in self.auth.users.items():
-            if u.admin_privileges:
-                continue
-            for act in grant_actions:
-                if match_permission(u.permissions, act):
-                    findings.append(EscalationFinding(
-                        rule_id="CP-ESC-03",
-                        name="Direct Policy Self-Attachment",
-                        severity="CRITICAL",
-                        source_identity=u_arn,
-                        target_identity=u_arn,
-                        mitre_attack_id="T1098.001",
-                        description=f"Identity {u.name} can attach administrator policies or inject inline allow-all statements to grant self full privileges.",
-                        hop_count=0,
-                        attack_chain=[f"{u.name} [{act}] -> AdministratorAccess"],
-                        remediation="Apply IAM Permission Boundaries to restrict policy attachment capabilities."
-                    ))
-                    break
-        return findings
-
-    def detect_assumerole_chains(self) -> List[EscalationFinding]:
-        findings = []
-        for u_arn, u in self.auth.users.items():
-            if u.admin_privileges:
-                continue
-            paths = self.attack_graph.find_paths_to_admin(u_arn)
-            for path in paths:
-                chain_str = " -> ".join([f"{step[0].split('/')[-1]} [{step[1]}]" for step in path]) + f" -> {path[-1][2].split('/')[-1]}"
+        # A role that trusts "*" is reported once by CP-ESC-05, not once per principal.
+        open_roles = {f.target_identity for f in self.detect_wildcard_trust()}
+        for src_arn, src in self.attack_graph.principals.items():
+            for hops in self.attack_graph.find_paths_to_admin(src_arn):
+                if hops[-1][2] in open_roles:
+                    continue
+                last = hops[-1][1]
+                all_assume = all(t["rule_id"] == "CP-ESC-04" for _, t, _ in hops)
+                rule_id = "CP-ESC-04" if all_assume else last["rule_id"]
+                name, mitre, fix = RULES[rule_id]
+                conditional = any(t["conditional"] for _, t, _ in hops)
+                target = hops[-1][2]
+                chain = [f"{short(a)} [{t['label']}{' (' + t['detail'] + ')' if t['detail'] else ''}] -> {short(b)}"
+                         for a, t, b in hops]
+                what = "gain administrator access" if target == ADMIN else f"act as admin {short(target)}"
+                desc = f"{src.identity_type} {src.name} can {what} in {len(hops)} step{'s' if len(hops) > 1 else ''}: {name.lower()}."
+                if conditional:
+                    desc += " At least one step depends on a policy condition that was not evaluated."
                 findings.append(EscalationFinding(
-                    rule_id="CP-ESC-04",
-                    name="Multi-Hop AssumeRole Chain to Admin",
-                    severity="HIGH" if len(path) > 1 else "CRITICAL",
-                    source_identity=u_arn,
-                    target_identity=path[-1][2],
-                    mitre_attack_id="T1548 / T1078.004",
-                    description=f"Identity {u.name} can escalate to administrative role {path[-1][2].split('/')[-1]} across {len(path)} hops.",
-                    hop_count=len(path),
-                    attack_chain=[chain_str],
-                    remediation="Audit sts:AssumeRole trust relationships and remove transitive lateral movement permissions."
+                    rule_id=rule_id, name=name,
+                    severity="CRITICAL" if len(hops) == 1 and not conditional else "HIGH",
+                    source_identity=src_arn,
+                    target_identity=hops[-1][0] if target == ADMIN else target,
+                    mitre_attack_id=mitre, description=desc, hop_count=len(hops),
+                    attack_chain=chain, remediation=fix, conditional=conditional,
                 ))
         return findings
 
     def detect_wildcard_trust(self) -> List[EscalationFinding]:
         findings = []
         for r_arn, r in self.auth.roles.items():
-            trust_doc = r.trust_policy or {}
-            stmts = trust_doc.get("Statement", [])
+            stmts = (r.trust_policy or {}).get("Statement", [])
             if isinstance(stmts, dict):
                 stmts = [stmts]
             for stmt in stmts:
-                if stmt.get("Effect") == "Allow":
-                    principal = stmt.get("Principal", {})
-                    is_wildcard = principal == "*" or principal == {"AWS": "*"}
-                    if isinstance(principal, dict) and "AWS" in principal:
-                        aws_p = principal["AWS"]
-                        if aws_p == "*" or (isinstance(aws_p, list) and "*" in aws_p):
-                            is_wildcard = True
-
-                    if is_wildcard:
-                        findings.append(EscalationFinding(
-                            rule_id="CP-ESC-05",
-                            name="Wildcard Principal Trust Policy",
-                            severity="CRITICAL" if r.admin_privileges else "HIGH",
-                            source_identity="* (Any Identity)",
-                            target_identity=r_arn,
-                            mitre_attack_id="T1199",
-                            description=f"Role {r.name} has a wildcard trust policy (Principal: *), allowing arbitrary external identities to assume it.",
-                            hop_count=0,
-                            attack_chain=[f"External Attacker -> sts:AssumeRole -> {r.name}"],
-                            remediation="Specify explicit account IDs or role ARNs in AssumeRolePolicyDocument."
-                        ))
-        return findings
-
-    def detect_login_profile_hijack(self) -> List[EscalationFinding]:
-        findings = []
-        for u_arn, u in self.auth.users.items():
-            if u.admin_privileges:
-                continue
-            can_profile = match_permission(u.permissions, "iam:CreateLoginProfile") or match_permission(u.permissions, "iam:UpdateLoginProfile")
-            if can_profile:
-                for target_arn, target_u in self.auth.users.items():
-                    if u_arn != target_arn and target_u.admin_privileges:
-                        findings.append(EscalationFinding(
-                            rule_id="CP-ESC-06",
-                            name="Console Login Password Reset / Hijack",
-                            severity="CRITICAL",
-                            source_identity=u_arn,
-                            target_identity=target_arn,
-                            mitre_attack_id="T1098",
-                            description=f"Identity {u.name} can reset the AWS Management Console password for administrator {target_u.name}.",
-                            hop_count=1,
-                            attack_chain=[f"{u.name} [iam:CreateLoginProfile] -> {target_u.name} Console Login"],
-                            remediation="Prevent non-administrators from managing login profiles across other identities."
-                        ))
-        return findings
-
-    def detect_update_trust_policy(self) -> List[EscalationFinding]:
-        findings = []
-        for u_arn, u in self.auth.users.items():
-            if u.admin_privileges:
-                continue
-            if match_permission(u.permissions, "iam:UpdateAssumeRolePolicy"):
-                for r_arn, r in self.auth.roles.items():
-                    if r.admin_privileges:
-                        findings.append(EscalationFinding(
-                            rule_id="CP-ESC-07",
-                            name="UpdateAssumeRolePolicy Trust Modification",
-                            severity="CRITICAL",
-                            source_identity=u_arn,
-                            target_identity=r_arn,
-                            mitre_attack_id="T1098",
-                            description=f"Identity {u.name} can alter the trust policy of role {r.name} to trust self, enabling full admin assumption.",
-                            hop_count=1,
-                            attack_chain=[f"{u.name} [iam:UpdateAssumeRolePolicy] -> {r.name}"],
-                            remediation="Restrict iam:UpdateAssumeRolePolicy to privileged identity administrators."
-                        ))
-        return findings
-
-    def detect_policy_version_privesc(self) -> List[EscalationFinding]:
-        findings = []
-        for u_arn, u in self.auth.users.items():
-            if u.admin_privileges:
-                continue
-            can_create_ver = match_permission(u.permissions, "iam:CreatePolicyVersion")
-            can_set_default = match_permission(u.permissions, "iam:SetDefaultPolicyVersion")
-            if can_create_ver or can_set_default:
-                findings.append(EscalationFinding(
-                    rule_id="CP-ESC-08",
-                    name="IAM Policy Version Rollback / Creation",
-                    severity="CRITICAL",
-                    source_identity=u_arn,
-                    target_identity=u_arn,
-                    mitre_attack_id="T1098",
-                    description=f"Identity {u.name} can create new versions of managed policies or roll back to historical versions containing admin rights.",
-                    hop_count=0,
-                    attack_chain=[f"{u.name} [iam:CreatePolicyVersion / iam:SetDefaultPolicyVersion] -> AdministratorAccess"],
-                    remediation="Enforce policy version pruning and restrict policy versioning permissions."
-                ))
+                if stmt.get("Effect") != "Allow":
+                    continue
+                principal = stmt.get("Principal", {})
+                aws_p = principal.get("AWS", []) if isinstance(principal, dict) else []
+                aws_p = [aws_p] if isinstance(aws_p, str) else aws_p
+                if principal == "*" or "*" in aws_p:
+                    name, mitre, fix = RULES["CP-ESC-05"]
+                    conditional = bool(stmt.get("Condition"))
+                    findings.append(EscalationFinding(
+                        rule_id="CP-ESC-05", name=name,
+                        severity="CRITICAL" if r.admin_privileges and not conditional else "HIGH",
+                        source_identity="* (any AWS identity)", target_identity=r_arn, mitre_attack_id=mitre,
+                        description=f"Role {r.name} trusts Principal \"*\", so identities in any AWS account can assume it"
+                                    + (" (subject to a condition that was not evaluated)." if conditional else "."),
+                        hop_count=1, attack_chain=[f"any AWS identity [sts:AssumeRole] -> {r.name}"],
+                        remediation=fix, conditional=conditional,
+                    ))
+                    break
         return findings

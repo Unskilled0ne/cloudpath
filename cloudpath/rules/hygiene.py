@@ -26,7 +26,7 @@ class HygieneRuleEngine:
     def check_mfa_status(self) -> List[HygieneFinding]:
         findings = []
         for arn, u in self.auth.users.items():
-            if not u.has_mfa and (u.admin_privileges or len(u.access_keys) > 0):
+            if u.has_mfa is False and (u.admin_privileges or len(u.access_keys) > 0):
                 findings.append(HygieneFinding(
                     rule_id="CP-HYG-01",
                     name="MFA Not Configured on Privileged User",
