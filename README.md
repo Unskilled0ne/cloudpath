@@ -1,3 +1,5 @@
+> **Moved.** This project now lives in [`offensive/cloudpath`](https://github.com/Unskilled0ne/offensive/tree/main/cloudpath) with its full history. This repository is archived.
+
 # cloudpath
 
 Finds privilege-escalation paths in an AWS account's IAM configuration by
